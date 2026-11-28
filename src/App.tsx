@@ -4,6 +4,7 @@ import {
   Calibration,
   KICK_GROUPS,
   KICK_SPECS,
+  PHASES,
   ROLE_LABEL,
   expectedKickSide,
   extractFeatures,
@@ -84,6 +85,18 @@ function sideStats(kicks: KickResult[], mode: CoachMode, side: Side) {
   if (own.length === 0) return null
   const avg = own.reduce((sum, k) => sum + k.analysis[mode].score, 0) / own.length
   return { count: own.length, avg: Math.round(avg) }
+}
+
+/** One reading in the strip under the camera. The tone colours the dot beside it; no tone means no dot. */
+type Status = { text: string; tone?: 'ok' | 'busy' | 'warn' | 'bad' }
+
+function StatusCell({ label, status }: { label: string; status: Status }) {
+  return (
+    <div className="status-cell">
+      <small>{label}</small>
+      <span title={status.text}>{status.tone && <i className={status.tone} />}{status.text}</span>
+    </div>
+  )
 }
 
 export default function App() {
@@ -396,179 +409,156 @@ export default function App() {
   const asymmetry = leftStats && rightStats && leftStats.count >= 2 && rightStats.count >= 2 ? leftStats.avg - rightStats.avg : null
   const rearLeg: Side = profile.stance === 'orthodox' ? 'right' : 'left'
 
+  const legRole = (side: Side) => (side === rearLeg ? 'rear' : 'lead')
+  const stanceLabel = profile.stance === 'orthodox' ? 'Orthodox' : 'Southpaw'
+  const showAlias = techniqueName.toLowerCase() !== kickType.toLowerCase()
+
+  /** The one message shown in the middle of the stage; at most one applies at a time. */
+  const prompt: { icon: IconName; title: string; body: string } | null = !cameraOn
+    ? { icon: 'camera', title: 'Step into frame', body: 'Place your whole body in view, with 2–3 metres of open space around you.' }
+    : showNoBody
+      ? { icon: 'target', title: 'No body detected', body: 'Step back until your head and both feet are visible. Tracking resumes automatically.' }
+      : showNoLegs
+        ? { icon: 'target', title: 'Legs not in view', body: 'Step back until your hips, knees and both feet are visible. Kicks are not counted while the legs are hidden, so arm movement is never read as a kick.' }
+        : null
+
+  const cameraStatus: Status = !cameraOn
+    ? { text: 'Off' }
+    : { text: live.fps > 0 ? `Live · ${live.fps} fps` : 'Live', tone: lowFps ? 'warn' : 'ok' }
+  const modelStatus: Status = !model
+    ? { text: 'Idle' }
+    : model.stage === 'wasm'
+      ? { text: 'Loading runtime…', tone: 'busy' }
+      : model.stage === 'model'
+        ? { text: `Loading model · ${model.detail}`, tone: 'busy' }
+        : model.stage === 'ready'
+          ? { text: `Ready · ${model.detail}`, tone: 'ok' }
+          : { text: 'Failed', tone: 'bad' }
+  const calibStatus: Status = !(cameraOn && live.detected)
+    ? { text: '—' }
+    : calibrated
+      ? { text: `Leg ${scale.legCm} cm · time ×${scale.timeScale.toFixed(2)} · ${scale.ageBand}`, tone: 'ok' }
+      : { text: `${Math.min(calib.samples, Calibration.REQUIRED)}/${Calibration.REQUIRED} · stand still, feet down`, tone: 'busy' }
+  const anglesStatus: Status = cameraOn && live.knee
+    ? { text: `L knee ${Math.round(live.knee.left)}° · R knee ${Math.round(live.knee.right)}° · lean ${Math.round(live.lean ?? 0)}°` }
+    : { text: '—' }
+
   return (
     <main className="app-shell">
-      <header>
+      <header className="app-header">
         <div className="brand">
           <div className="brand-mark"><Icon name="activity" size={20} /></div>
           <div><strong>KINETIQ</strong><span>COMBAT LAB</span></div>
         </div>
-        <div className="session-title">
-          <span className={`live-dot ${analyzing ? 'active' : ''}`} />
-          <div><small>{analyzing ? 'LIVE SESSION' : 'SESSION PAUSED'}</small><strong>{kickType} · {coach.name}</strong><em>{techniqueName}</em></div>
+        <div className="header-actions">
+          <div className={`session-chip ${analyzing ? 'live' : ''}`}><span />{analyzing ? 'Live session' : 'Session paused'}</div>
+          <button className="profile-button" aria-label="Athlete profile settings" title="Athlete profile" onClick={openSettings}>
+            <span>{profile.heightCm} cm · {profile.age !== null ? `${profile.age} yrs · ` : ''}{stanceLabel}</span>
+            <Icon name="settings" size={16} />
+          </button>
         </div>
-        <nav>
-          <button className="icon-button" aria-label="Athlete profile settings" title="Athlete profile" onClick={openSettings}><Icon name="settings" /></button>
-          <button className="avatar" aria-label="Athlete profile" title={`${profile.heightCm} cm · ${profile.age ?? '–'} yrs · ${profile.stance}`} onClick={openSettings}>{profile.heightCm}</button>
-        </nav>
       </header>
 
-      <section className="workspace">
-        <div className="left-column">
-          <div className="control-bar">
-            <div className="select-wrap">
-              <small>TECHNIQUE</small>
-              <select value={kickType} onChange={event => setKickType(event.target.value as KickType)}>
-                {KICK_GROUPS.map(group => (
-                  <optgroup key={group} label={group}>
-                    {KICK_SPECS.filter(k => k.group === group).map(k => <option key={k.id}>{k.id}</option>)}
-                  </optgroup>
-                ))}
-              </select>
-            </div>
-            <div className="control-divider" />
-            <div className="phase-tabs" aria-label="Kick phase">
-              {(['CHAMBER', 'IMPACT', 'RECOVERY'] as Phase[]).map(item => (
-                <button
-                  key={item}
-                  className={`${selectedPhase === item ? 'active' : ''} ${live.phase === item ? 'live' : ''}`}
-                  onClick={() => setSelectedPhase(item)}
-                >
-                  {item}
+      <div className="workspace">
+        <section className="stage-column" aria-label="Camera and session controls">
+          <div className="stage-card">
+            <div className="toolbar">
+              <label className="field technique-field">
+                <span className="field-label">Technique{showAlias && <em>{techniqueName}</em>}</span>
+                <span className="select">
+                  <select value={kickType} onChange={event => setKickType(event.target.value as KickType)}>
+                    {KICK_GROUPS.map(group => (
+                      <optgroup key={group} label={group}>
+                        {KICK_SPECS.filter(k => k.group === group).map(k => <option key={k.id}>{k.id}</option>)}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <Icon name="chevron" size={15} />
+                </span>
+              </label>
+              <div className="field">
+                <span className="field-label">Coach</span>
+                <div className="segmented" role="radiogroup" aria-label="Coach mode">
+                  {COACH_MODES.map(c => (
+                    <button
+                      key={c.id}
+                      role="radio"
+                      aria-checked={mode === c.id}
+                      className={mode === c.id ? `active ${c.id}` : ''}
+                      title={c.name}
+                      onClick={() => setMode(c.id)}
+                    >
+                      {c.short}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="toolbar-actions">
+                <button className="btn" onClick={toggleCamera}><Icon name="camera" size={16} />{cameraOn ? 'Stop camera' : 'Enable camera'}</button>
+                <button className={`btn primary ${analyzing ? 'recording' : ''}`} onClick={toggleAnalysis}>
+                  <span className="record-icon"><Icon name={analyzing ? 'pause' : 'record'} size={14} /></span>
+                  {analyzing ? 'Pause analysis' : 'Analyze kick'}
                 </button>
-              ))}
-            </div>
-            <div className="control-divider" />
-            <div className="mode-toggle" role="radiogroup" aria-label="Coach mode">
-              <small>COACH</small>
-              <div>
-                {COACH_MODES.map(c => (
-                  <button
-                    key={c.id}
-                    role="radio"
-                    aria-checked={mode === c.id}
-                    className={mode === c.id ? `active ${c.id}` : ''}
-                    title={c.name}
-                    onClick={() => setMode(c.id)}
-                  >
-                    {c.short}
-                  </button>
-                ))}
               </div>
             </div>
-            <div className="camera-status"><span className={cameraOn ? 'on' : ''} />{cameraOn ? 'CAMERA LIVE' : 'CAMERA OFF'}</div>
-          </div>
 
-          <div className="camera-stage" ref={stageRef}>
-            <video ref={videoRef} autoPlay muted playsInline className={cameraOn ? 'visible' : ''} />
-            {!cameraOn && <div className="ambient-figure" />}
-            <div className="scan-grid" />
-            <canvas ref={canvasRef} className="pose-canvas" aria-label="Whole-body tracking skeleton" />
-            <div className="stage-top">
-              <span><Icon name="target" size={15} /> FULL BODY · 33 MARKERS</span>
-              <span className={`model-status ${model?.stage ?? ''}`}>
-                {!model && 'MODEL IDLE'}
-                {model?.stage === 'wasm' && 'LOADING RUNTIME…'}
-                {model?.stage === 'model' && `LOADING MODEL · ${model.detail?.toUpperCase()}`}
-                {model?.stage === 'ready' && `POSE MODEL · ${model.detail}`}
-                {model?.stage === 'error' && 'MODEL FAILED'}
-              </span>
+            <div className="camera-stage" ref={stageRef}>
+              <video ref={videoRef} autoPlay muted playsInline className={cameraOn ? 'visible' : ''} />
+              {!cameraOn && <div className="ambient-figure" />}
+              <div className="scan-grid" />
+              <div className="floor-line"><span>STANCE PLANE</span></div>
+              <canvas ref={canvasRef} className="pose-canvas" aria-label="Whole-body tracking skeleton" />
+              <div className="stage-hud">
+                <div className="hud-row">
+                  {cameraOn ? (
+                    <div className={`chip ${analyzing ? 'active' : ''} ${lowFps ? 'warn' : ''}`}>
+                      <span className="chip-dot" />
+                      {analyzing ? `Tracking${live.phase !== 'IDLE' ? ` · ${live.phase}` : ''}` : 'Preview'}
+                      {lowFps && ' · too slow, fast kicks may be missed'}
+                    </div>
+                  ) : <span />}
+                  {analysis && last && (
+                    <div className="chip solid">Kick {last.id} · {last.side} ({legRole(last.side)}) · {coach.short} {analysis.score}</div>
+                  )}
+                </div>
+                {(error || notice) && (
+                  <div className="hud-alerts">
+                    {error && <div className="banner error" role="alert">{error}</div>}
+                    {notice && <div className="banner" role="status">{notice}</div>}
+                  </div>
+                )}
+                <div className="hud-centre">
+                  {prompt && (
+                    <div className="stage-prompt">
+                      <div className="prompt-icon"><Icon name={prompt.icon} size={24} /></div>
+                      <strong>{prompt.title}</strong>
+                      <p>{prompt.body}</p>
+                    </div>
+                  )}
+                </div>
+                <div className="hud-row">
+                  {cameraOn && analyzing && live.detected && <div className="chip hot">Watching · {watching}</div>}
+                </div>
+              </div>
             </div>
-            <div className="floor-line"><span>STANCE PLANE</span></div>
-            {!cameraOn && (
-              <div className="camera-prompt">
-                <div className="prompt-icon"><Icon name="camera" size={25} /></div>
-                <strong>Step into frame</strong>
-                <p>Place your whole body in view, with 2–3 metres of open space around you.</p>
-              </div>
-            )}
-            {showNoBody && (
-              <div className="camera-prompt">
-                <div className="prompt-icon"><Icon name="target" size={25} /></div>
-                <strong>No body detected</strong>
-                <p>Step back until your head and both feet are visible. Tracking resumes automatically.</p>
-              </div>
-            )}
-            {showNoLegs && (
-              <div className="camera-prompt">
-                <div className="prompt-icon"><Icon name="target" size={25} /></div>
-                <strong>Legs not in view</strong>
-                <p>Step back until your hips, knees and both feet are visible. Kicks are not counted while the legs are hidden, so arm movement is never read as a kick.</p>
-              </div>
-            )}
-            {cameraOn && (
-              <div className={`tracking-pill ${analyzing ? '' : 'muted'} ${lowFps ? 'warn' : ''}`}>
-                <span />
-                {analyzing ? `TRACKING · ${live.fps} FPS${lowFps ? ' · TOO SLOW, FAST KICKS MAY BE MISSED' : ''}${live.phase !== 'IDLE' ? ` · ${live.phase}` : ''}` : `PREVIEW · ${live.fps} FPS`}
-              </div>
-            )}
-            {cameraOn && analyzing && live.detected && (
-              <div className="focus-pill">WATCHING · {watching}</div>
-            )}
-            {cameraOn && live.knee && (
-              <div className="live-readout">
-                L KNEE {Math.round(live.knee.left)}° · R KNEE {Math.round(live.knee.right)}° · LEAN {Math.round(live.lean ?? 0)}°
-              </div>
-            )}
-            {cameraOn && live.detected && (
-              <div className={`calib-pill ${calibrated ? 'ready' : ''}`}>
-                {calibrated
-                  ? `BODY CALIBRATED · LEG ${scale.legCm} cm · TIME ×${scale.timeScale.toFixed(2)} · ${scale.ageBand.toUpperCase()}`
-                  : `CALIBRATING ${Math.min(calib.samples, Calibration.REQUIRED)}/${Calibration.REQUIRED} · STAND STILL, FEET DOWN`}
-              </div>
-            )}
-            {analysis && last && (
-              <div className="kick-pill">
-                KICK {last.id} · {last.side.toUpperCase()} ({last.side === rearLeg ? 'REAR' : 'LEAD'}) · {coach.short} {analysis.score}
-              </div>
-            )}
-            {notice && <div className="notice-banner">{notice}</div>}
-            {error && <div className="error-banner">{error}</div>}
-            <div className="stage-controls">
-              <button className="secondary-control" onClick={toggleCamera}><Icon name="camera" size={17} />{cameraOn ? 'Stop camera' : 'Enable camera'}</button>
-              <button className={`record-control ${analyzing ? 'recording' : ''}`} onClick={toggleAnalysis}>
-                <span className="record-icon"><Icon name={analyzing ? 'pause' : 'record'} size={15} /></span>
-                {analyzing ? 'Pause analysis' : 'Analyze kick'}
-              </button>
+
+            <div className="status-strip">
+              <StatusCell label="Camera" status={cameraStatus} />
+              <StatusCell label="Pose model" status={modelStatus} />
+              <StatusCell label="Calibration" status={calibStatus} />
+              <StatusCell label="Live angles" status={anglesStatus} />
             </div>
           </div>
 
-          <div className="privacy-note"><Icon name="shield" size={15} /> Pose data is processed on-device in your browser. Video is not saved or uploaded.</div>
-        </div>
+          <p className="privacy-note"><Icon name="shield" size={15} /> Pose data is processed on-device in your browser. Video is not saved or uploaded.</p>
+        </section>
 
-        {showSettings && (
-          <div className="settings-backdrop" onClick={() => setShowSettings(false)}>
-            <form className="settings-panel" onClick={event => event.stopPropagation()} onSubmit={event => { event.preventDefault(); commitSettings() }}>
-              <div className="panel-heading"><div><small>ATHLETE PROFILE</small><h2>Scale targets to your body</h2></div></div>
-              <p className="settings-help">
-                Height sets your estimated leg length, and the camera measures your leg-to-torso ratio while you stand still, so timing targets fit your limbs. Age is optional and only tightens the knee-lock limit for youth and relaxes timing for masters. Stance decides which leg is rear.
-              </p>
-              <label>
-                <span>Height (cm)</span>
-                <input type="number" min={100} max={250} inputMode="numeric" value={draft.heightCm} onChange={event => setDraft({ ...draft, heightCm: Number(event.target.value) })} />
-              </label>
-              <label>
-                <span>Age (optional)</span>
-                <input type="number" min={5} max={99} inputMode="numeric" placeholder="—" value={draft.age ?? ''} onChange={event => setDraft({ ...draft, age: event.target.value === '' ? null : Number(event.target.value) })} />
-              </label>
-              <label>
-                <span>Stance</span>
-                <select value={draft.stance} onChange={event => setDraft({ ...draft, stance: event.target.value as Stance })}>
-                  <option value="orthodox">Orthodox (left foot forward, right leg rear)</option>
-                  <option value="southpaw">Southpaw (right foot forward, left leg rear)</option>
-                </select>
-              </label>
-              <div className="settings-actions">
-                <button type="button" className="secondary-control" onClick={() => setShowSettings(false)}>Cancel</button>
-                <button type="submit" className="record-control">Save profile</button>
-              </div>
-            </form>
-          </div>
-        )}
-
-        <aside>
-          <section className="score-panel">
-            <div className="panel-heading"><div><small>TECHNIQUE SCORE · {coach.short}</small><h2>{mode === 'taekwondo' ? 'Form assessment' : 'Whole-body efficiency'}</h2></div><button aria-label="Score information" title={`Weighted average of every joint metric across chamber, impact and recovery, using the ${coach.name}'s targets and priorities.`}><Icon name="info" size={17} /></button></div>
+        <aside className="insights">
+          <section className="panel score-panel">
+            <div className="panel-heading">
+              <div><small>Technique score · {coach.short}</small><h2>{mode === 'taekwondo' ? 'Form assessment' : 'Whole-body efficiency'}</h2></div>
+              <button className="icon-button" aria-label="Score information" title={`Weighted average of every joint metric across chamber, impact and recovery, using the ${coach.name}'s targets and priorities.`}><Icon name="info" size={17} /></button>
+            </div>
             <div className="score-row">
               <div className={`score-ring ${mode}`} style={{ ['--score' as string]: `${analysis?.score ?? 0}%` }}>
                 <span><strong>{analysis ? analysis.score : '--'}</strong><small>/100</small></span>
@@ -578,49 +568,83 @@ export default function App() {
                 <p>{band ? band.body : analyzing ? 'Throw the selected kick with your whole body in frame, side-on to the camera for straight and spinning kicks. The score appears when the foot lands.' : 'Enable the camera and press Analyze kick. Each completed kick is scored automatically.'}</p>
                 {analysis && <p className="verdict">{analysis.verdict}</p>}
                 {analysis && (
-                  <span className={delta !== null && delta < 0 ? 'down' : ''}>
+                  <span className={`delta ${delta !== null && delta < 0 ? 'down' : ''}`}>
                     {delta === null ? 'First kick' : `${delta >= 0 ? '+' : ''}${delta}`} <small>{delta === null ? 'recorded' : 'from previous kick'}</small>
                   </span>
                 )}
               </div>
             </div>
             {last && (
-              <div className="kick-facts">
-                <small>KICK {last.id} · {last.kickType.toUpperCase()} · {last.side.toUpperCase()} ({last.side === rearLeg ? 'REAR' : 'LEAD'}) LEG · {Math.round(last.durationMs)} ms</small>
-                <div>
-                  <span title="Fastest the foot moved across the camera's view before contact. Movement toward or away from the camera is not seen, so treat it as a floor and compare your own kicks.">
-                    FOOT SPEED {last.stats.footSpeed !== null ? `${last.stats.footSpeed.toFixed(1)} m/s` : '—'}
-                    {bestSpeed !== null && last.stats.footSpeed !== null && (last.stats.footSpeed >= bestSpeed ? ' · BEST YET' : ` · BEST ${bestSpeed.toFixed(1)}`)}
-                  </span>
-                  <span title="Share of the kick during which the kicking leg was tracked, weighted by how clearly it was seen.">TRACKING {last.stats.tracking}%</span>
-                  <span>{last.stats.frames} FRAMES</span>
-                </div>
-                {stale && <p>Showing kick {last.id}, a {last.requestedKickType}. Throw a {kickType} to replace this reading.</p>}
-                {last.cautions.map(text => <p key={text}>{text}</p>)}
+              <div className="panel-section">
+                <div className="section-label">Kick {last.id} · {last.kickType} · {last.side} ({legRole(last.side)}) leg</div>
+                <dl className="stat-grid">
+                  <div className="stat">
+                    <dt>Duration</dt>
+                    <dd>{Math.round(last.durationMs)} ms</dd>
+                  </div>
+                  <div className="stat" title="Fastest the foot moved across the camera's view before contact. Movement toward or away from the camera is not seen, so treat it as a floor and compare your own kicks.">
+                    <dt>Foot speed</dt>
+                    <dd>
+                      {last.stats.footSpeed !== null ? `${last.stats.footSpeed.toFixed(1)} m/s` : '—'}
+                      {bestSpeed !== null && last.stats.footSpeed !== null && <small>{last.stats.footSpeed >= bestSpeed ? 'best yet' : `best ${bestSpeed.toFixed(1)}`}</small>}
+                    </dd>
+                  </div>
+                  <div className="stat" title="Share of the kick during which the kicking leg was tracked, weighted by how clearly it was seen.">
+                    <dt>Tracking</dt>
+                    <dd>{last.stats.tracking}%</dd>
+                  </div>
+                  <div className="stat">
+                    <dt>Frames</dt>
+                    <dd>{last.stats.frames}</dd>
+                  </div>
+                </dl>
+                {stale && <p className="caution">Showing kick {last.id}, a {last.requestedKickType}. Throw a {kickType} to replace this reading.</p>}
+                {last.cautions.map(text => <p className="caution" key={text}>{text}</p>)}
               </div>
             )}
             {(leftStats || rightStats) && (
-              <div className="symmetry">
-                <small>LEG SYMMETRY</small>
-                <div>
-                  <span>L {leftStats ? `${leftStats.avg} avg · ${leftStats.count}×` : '—'}</span>
-                  <span>R {rightStats ? `${rightStats.avg} avg · ${rightStats.count}×` : '—'}</span>
-                </div>
+              <div className="panel-section">
+                <div className="section-label">Leg symmetry</div>
+                <dl className="stat-grid pair">
+                  <div className="stat">
+                    <dt>Left leg</dt>
+                    <dd>{leftStats ? <>{leftStats.avg}<small>avg · {leftStats.count}×</small></> : '—'}</dd>
+                  </div>
+                  <div className="stat">
+                    <dt>Right leg</dt>
+                    <dd>{rightStats ? <>{rightStats.avg}<small>avg · {rightStats.count}×</small></> : '—'}</dd>
+                  </div>
+                </dl>
                 {asymmetry !== null && Math.abs(asymmetry) >= 10 && (
-                  <p>{asymmetry > 0 ? 'Right' : 'Left'}-leg kicks score {Math.abs(asymmetry)} lower. Check {asymmetry > 0 ? 'left' : 'right'}-leg balance and support-foot pivot, and drill the weaker side.</p>
+                  <p className="caution">{asymmetry > 0 ? 'Right' : 'Left'}-leg kicks score {Math.abs(asymmetry)} lower. Check {asymmetry > 0 ? 'left' : 'right'}-leg balance and support-foot pivot, and drill the weaker side.</p>
                 )}
               </div>
             )}
           </section>
 
-          <section className="angles-panel">
-            <div className="panel-heading"><div><small>JOINT ANGLES</small><h2>{phaseLabel} phase</h2></div><span className="phase-count">{last ? `${optimalCount} / ${scoredMetrics.length} optimal` : '— / —'}</span></div>
+          <section className="panel angles-panel">
+            <div className="panel-heading">
+              <div><small>Joint angles</small><h2>{phaseLabel} phase</h2></div>
+              <span className={`phase-count ${last ? '' : 'empty'}`}>{last ? `${optimalCount} / ${scoredMetrics.length} optimal` : '— / —'}</span>
+            </div>
+            <div className="phase-tabs" role="group" aria-label="Kick phase">
+              {PHASES.map(item => (
+                <button
+                  key={item}
+                  aria-pressed={selectedPhase === item}
+                  className={`${selectedPhase === item ? 'active' : ''} ${live.phase === item ? 'live' : ''}`}
+                  onClick={() => setSelectedPhase(item)}
+                >
+                  {item}
+                </button>
+              ))}
+            </div>
             <div className="angle-list">
               {visibleMetrics.map(metric => (
                 <div className={`angle-row ${metric.lowConfidence ? 'unsure' : ''}`} key={metric.key}>
                   <span className={`status-dot ${metric.lowConfidence ? 'unsure' : metric.state}`} />
                   <div><strong>{metric.label}</strong><small>{metric.lowConfidence ? 'Joint not clearly seen · not scored' : `Target ${metric.targetLabel}`}</small></div>
-                  <span className={metric.lowConfidence ? 'unsure' : metric.state}>{metric.value}{metric.unit === 'ms' ? ' ms' : metric.unit}</span>
+                  <span className={`angle-value ${metric.lowConfidence ? 'unsure' : metric.state}`}>{metric.value}{metric.unit === 'ms' ? ' ms' : metric.unit}</span>
                 </div>
               ))}
               {!last && (
@@ -638,8 +662,11 @@ export default function App() {
             )}
           </section>
 
-          <section className="feedback-panel">
-            <div className="panel-heading"><div><small>{coach.name.toUpperCase()}</small><h2>{coach.feedbackTitle}</h2></div><span className="count-badge">{analysis ? analysis.feedback.length : 0}</span></div>
+          <section className="panel feedback-panel">
+            <div className="panel-heading">
+              <div><small>{coach.name}</small><h2>{coach.feedbackTitle}</h2></div>
+              <span className="count-badge">{analysis ? analysis.feedback.length : 0}</span>
+            </div>
             <p className="coach-voice">{coach.voice}</p>
             {miss && (
               <div className="miss-note">
@@ -656,7 +683,7 @@ export default function App() {
                     <div>
                       <div className="feedback-title"><strong>{item.title}</strong><small className={item.tone}>{item.tag}</small></div>
                       <p>{item.body}</p>
-                      <p className="feedback-meta">{item.phase} · MEASURED {item.measured} · TARGET {item.targetLabel}{trend ? ` · ${trend.toUpperCase()}` : ''}</p>
+                      <p className="feedback-meta">{item.phase} · measured {item.measured} · target {item.targetLabel}{trend ? ` · ${trend}` : ''}</p>
                     </div>
                   </article>
                 )
@@ -665,7 +692,40 @@ export default function App() {
             </div>
           </section>
         </aside>
-      </section>
+      </div>
+
+      {showSettings && (
+        <div className="settings-backdrop" onClick={() => setShowSettings(false)}>
+          <form className="settings-panel" onClick={event => event.stopPropagation()} onSubmit={event => { event.preventDefault(); commitSettings() }}>
+            <div className="panel-heading"><div><small>Athlete profile</small><h2>Scale targets to your body</h2></div></div>
+            <p className="settings-help">
+              Height sets your estimated leg length, and the camera measures your leg-to-torso ratio while you stand still, so timing targets fit your limbs. Age is optional and only tightens the knee-lock limit for youth and relaxes timing for masters. Stance decides which leg is rear.
+            </p>
+            <label className="field">
+              <span className="field-label">Height (cm)</span>
+              <input type="number" min={100} max={250} inputMode="numeric" value={draft.heightCm} onChange={event => setDraft({ ...draft, heightCm: Number(event.target.value) })} />
+            </label>
+            <label className="field">
+              <span className="field-label">Age (optional)</span>
+              <input type="number" min={5} max={99} inputMode="numeric" placeholder="—" value={draft.age ?? ''} onChange={event => setDraft({ ...draft, age: event.target.value === '' ? null : Number(event.target.value) })} />
+            </label>
+            <label className="field">
+              <span className="field-label">Stance</span>
+              <span className="select">
+                <select value={draft.stance} onChange={event => setDraft({ ...draft, stance: event.target.value as Stance })}>
+                  <option value="orthodox">Orthodox (left foot forward, right leg rear)</option>
+                  <option value="southpaw">Southpaw (right foot forward, left leg rear)</option>
+                </select>
+                <Icon name="chevron" size={15} />
+              </span>
+            </label>
+            <div className="settings-actions">
+              <button type="button" className="btn" onClick={() => setShowSettings(false)}>Cancel</button>
+              <button type="submit" className="btn primary">Save profile</button>
+            </div>
+          </form>
+        </div>
+      )}
     </main>
   )
 }
