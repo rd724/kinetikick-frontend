@@ -1,0 +1,10 @@
+{
+  "description": "Analyze MMA kicks with camera-based skeleton tracking, joint-angle guidance, and technique feedback to help fighters improve form and power.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
